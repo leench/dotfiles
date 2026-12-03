@@ -233,7 +233,7 @@ export async function joinProjectRoom(options: JoinRoomOptions): Promise<AutoJoi
     return { index, status: "refused", reason: "席位由本 Agent 的其他会话占用，且本会话在此已被接替过，不自动抢回" };
   }
   if (refusal.presence === "online") {
-    return { index, status: "refused", reason: "席位由本 Agent 的其他会话占用（该会话在线），不自动接替" };
+    return { index, status: "refused", reason: "席位由本 Agent 的其他会话占用（该会话在线），不自动接替；无法从拒绝响应确认占位 ID 或 Room ID" };
   }
   if (refusal.presence !== "offline") {
     return { index, status: "refused", reason: "席位由本 Agent 的其他会话占用，在线状态无法确认，不自动接替" };

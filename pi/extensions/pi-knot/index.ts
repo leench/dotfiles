@@ -618,7 +618,12 @@ class Runtime {
       this.notify(summary.info, "info");
     }
     for (const warning of summary.warnings) {
-      this.notify(warning, "warning");
+      const service = new URL(base.restBase).host;
+      this.notify(
+        `${warning} [服务 ${service}；本次请求 agent_session_id=${config.agentSessionId}；` +
+          `Pi 会话 ${this.piSessionId}；PID ${process.pid}]`,
+        "warning",
+      );
     }
   }
 

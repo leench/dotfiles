@@ -1591,7 +1591,9 @@ test("占位会话在线时不自动接替，即使配置了 replaceOffline", as
     assert.equal(mcpCalls(started.server).length, 1, "在线席位不能发第二次请求");
     const notice = autoJoinNotices(started)[0];
     assert.match(notice, /未自动接替/);
-    assert.match(notice, /该会话在线/);
+    assert.match(notice, /该会话在线.*无法从拒绝响应确认占位 ID 或 Room ID/);
+    assert.match(notice, /本次请求 agent_session_id=\d+；Pi 会话 .+；PID \d+/);
+    assert.ok(notice.includes(new URL(server.restUrl).host));
     assert.equal(notice.includes(SEAT), false, "席位令牌不进通知");
     assert.equal(notice.includes("bbbbbbbb"), false, "链接不进通知");
     assert.equal(started.session.notices.find((item) => item.message.includes("未自动接替"))?.type, "warning");
