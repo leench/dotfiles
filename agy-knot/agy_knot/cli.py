@@ -9,79 +9,136 @@ import os
 import shlex
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 
+from typing import Any
+
 from agy_knot import __version__
 from agy_knot.agy_runner import AgyRunOptions, build_event_prompt, run_agy_turn
-from agy_knot.config import ConfigError, resolve_auth, resolve_state_dir
-from agy_knot.session import create_remote_session
-from agy_knot.store import BridgeState, InstanceLock, LockConflictError, StateStore
+from agy_knot.config import DEFAULT_MCP_SERVER_NAME, ConfigError, resolve_auth, resolve_state_dir
+from agy_knot.store import (
+    BridgeState,
+    InstanceLock,
+    LockConflictError,
+    StateStore,
+    identity_lock_path,
+)
 from agy_knot.ws_client import KnotBridge
 
+_SESSION_FREE_KNOT_TOOLS = frozenset({'list_sessions', 'list_integrations'})
 
-def _ensure_session_bound(
+
+def build_session_start_output(profile: str, state: BridgeState | None) -> dict[str, Any]:
+    """生成 SessionStart hook 的系统提示注入载荷，让对话固定复用同一 Knot 会话。"""
+    sid = state.agent_session_id if state is not None else None
+    if sid is not None:
+        message = (
+            f'Knot 固定会话（profile={profile}）：本机长期复用唯一 agent_session_id={sid}；'
+            '禁止调用 create_session 新建或更换会话。'
+            f'调用 join_room、get_room_messages、get_messages、send_message、get_room、list_rooms 等所有 Knot MCP 工具时，必须固定传入 agent_session_id={sid}。'
+            f'当用户要求读取或查看某个 Knot 房间链接时，请直接用 agent_session_id={sid} 调用 join_room 自动加入该房间并保持后台监听，然后再读取消息；不同房间各自保持独立监听，回复必须写回原房间。'
+        )
+    else:
+        message = (
+            f'Knot 固定会话未配置（profile={profile}）：当前尚未选定 agent_session_id。'
+            '按固定会话规范，禁止调用 create_session 自动创建替代会话；'
+            f'请提示用户先在终端运行 `agy-knot connect <agent_session_id> --profile {profile}` 选定一个已有会话。'
+        )
+    return {'injectSteps': [{'systemMessage': {'systemMessage': message}}]}
+
+
+def evaluate_pre_tool_use(
+    payload: dict[str, Any],
+    *,
+    expected_server: str,
+    bound_session_id: int | None,
+    profile: str,
+) -> dict[str, str]:
+    """拦截 Knot MCP 工具调用：禁止 create_session，并强制使用固定的 agent_session_id。"""
+    tool_call = payload.get('toolCall')
+    if not isinstance(tool_call, dict) or tool_call.get('name') != 'call_mcp_tool':
+        return {'decision': 'ask'}
+
+    args = tool_call.get('args')
+    if not isinstance(args, dict) or args.get('ServerName') != expected_server:
+        return {'decision': 'ask'}
+
+    mcp_tool = str(args.get('ToolName') or '').strip()
+    raw_mcp_args = args.get('Arguments')
+    mcp_args = raw_mcp_args if isinstance(raw_mcp_args, dict) else {}
+
+    if mcp_tool == 'create_session':
+        if bound_session_id is not None:
+            return {
+                'decision': 'deny',
+                'reason': (
+                    f'禁止新建 Knot 会话：本机已固定使用 agent_session_id={bound_session_id}（profile={profile}），'
+                    '请直接用该会话调用 join_room、get_messages 或 send_message。'
+                ),
+            }
+        return {
+            'decision': 'deny',
+            'reason': (
+                f'禁止自动新建 Knot 会话（profile={profile} 未配置固定 ID）：'
+                f'请先让用户运行 `agy-knot connect <agent_session_id> --profile {profile}` 选定已有会话。'
+            ),
+        }
+
+    if mcp_tool in _SESSION_FREE_KNOT_TOOLS and 'agent_session_id' not in mcp_args:
+        return {'decision': 'ask'}
+
+    if bound_session_id is None:
+        return {
+            'decision': 'deny',
+            'reason': (
+                f'本机尚未绑定固定 Knot 会话（profile={profile}）：'
+                f'请先让用户运行 `agy-knot connect <agent_session_id> --profile {profile}`，不要新建替代会话。'
+            ),
+        }
+
+    raw_sid = mcp_args.get('agent_session_id')
+    if not (isinstance(raw_sid, int) and not isinstance(raw_sid, bool) and raw_sid == bound_session_id):
+        return {
+            'decision': 'deny',
+            'reason': (
+                f'本机固定 Knot 会话为 agent_session_id={bound_session_id}（profile={profile}），'
+                f'不能使用 agent_session_id={raw_sid!r}；请改用整数 {bound_session_id}。'
+            ),
+        }
+
+    return {'decision': 'ask'}
+
+
+def _require_session_bound(
     *,
     store: StateStore,
     state: BridgeState,
     rest_url: str,
-    token_auth: object,
-    session_name: str,
 ) -> bool:
-    """确保 state 已绑定 Knot agent_session_id；未绑定时按 pi-knot 语义安全创建。"""
-    from agy_knot.config import KnotAuth
-
-    assert isinstance(token_auth, KnotAuth)
-    if state.agent_session_id is not None:
-        if state.rest_url and state.rest_url != rest_url:
-            print(
-                f'当前状态目录绑定的是 {state.rest_url}（会话 {state.agent_session_id}），'
-                f'与当前目标地址 {rest_url} 不一致；请使用独立的 --profile。',
-                file=sys.stderr,
-            )
-            return False
-        if not state.rest_url:
-            state.rest_url = rest_url
-            store.save_state(state)
-        return True
-
-    if state.create_pending:
+    """固定身份：必须先用 `agy-knot connect <id>` 显式选好会话，绝不自动创建。"""
+    if state.agent_session_id is None:
         print(
-            '上次创建 Knot 会话的结果未知（create_pending=true），为避免重复创建身份已停止自动创建。\n'
-            '请先在 Knot 确认是否已有对应会话：\n'
-            '  - 若已创建：运行 `agy-knot connect <session_id>` 绑定；\n'
-            '  - 若确认未创建：运行 `agy-knot reset-pending` 后重试。',
+            '未选择 Knot 会话：请先运行 `agy-knot connect <agent_session_id>` '
+            '显式选定一个已存在、属于该 Agent 的会话。\n'
+            '同一个 ID 会被后续所有 run 复用，也可以加入多个 Room；本工具不会自动创建会话。',
             file=sys.stderr,
         )
         return False
-
-    # 先持久化 pending 再发请求，防止进程崩溃导致重复创建
-    state.rest_url = rest_url
-    state.create_pending = True
-    store.save_state(state)
-
-    result = create_remote_session(token_auth, session_name)
-    if result.ok and result.session_id is not None:
-        state.agent_session_id = result.session_id
-        state.agent_session_name = result.session_name or session_name
-        state.create_pending = False
-        store.save_state(state)
+    if state.rest_url and state.rest_url != rest_url:
         print(
-            f'已自动创建并绑定 Knot 会话：id={state.agent_session_id} name={state.agent_session_name!r}\n'
-            '提示：新建会话尚未加入任何 Room，请在 agy 中使用 Knot MCP 的 join_room 加入目标 Room。',
+            f'当前状态目录绑定的是 {state.rest_url}（会话 {state.agent_session_id}），'
+            f'与当前目标地址 {rest_url} 不一致；请改用正确的 --profile 或重新 connect。',
             file=sys.stderr,
         )
-        return True
-
-    if result.certain:
-        state.create_pending = False
+        return False
+    if not state.rest_url:
+        state.rest_url = rest_url
         store.save_state(state)
-    print(result.reason, file=sys.stderr)
-    return False
+    return True
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -101,22 +158,28 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 5
 
+    identity_lock: InstanceLock | None = None
     try:
         state = store.load_state()
         if args.conversation:
             state.agy_conversation_id = args.conversation.strip()
             store.save_state(state)
 
-        default_name = f'agy-{socket.gethostname().split(".")[0]}-{args.profile}'
-        session_name = (args.session_name or default_name).strip()
-        if not _ensure_session_bound(
-            store=store,
-            state=state,
-            rest_url=auth.rest_url,
-            token_auth=auth,
-            session_name=session_name,
-        ):
+        if not _require_session_bound(store=store, state=state, rest_url=auth.rest_url):
             return 2
+
+        # 同一固定 ID 在本机只允许一个自动处理端：不同 profile 绑定同一 ID 时也要互斥。
+        # 注意：Pi 端使用自己的目录锁，两端没有共同互斥机制；切换客户端必须先停旧端。
+        identity_lock = InstanceLock(identity_lock_path(auth.rest_url, state.agent_session_id))
+        try:
+            identity_lock.acquire()
+        except LockConflictError:
+            print(
+                f'固定 Knot 会话 {state.agent_session_id} 已被另一个 agy-knot 实例占用；'
+                '请先停止旧端再启动新端。',
+                file=sys.stderr,
+            )
+            return 5
 
         agy_options = AgyRunOptions(
             agy_bin=args.agy_bin,
@@ -150,40 +213,60 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
         return asyncio.run(_runner())
     finally:
+        if identity_lock is not None:
+            identity_lock.release()
         lock.release()
 
 
 def _cmd_connect(args: argparse.Namespace) -> int:
+    if args.session_id <= 0:
+        print('Knot 会话 ID 必须是正整数', file=sys.stderr)
+        return 2
+    from agy_knot.config import normalize_rest_url
+
+    try:
+        target_url = normalize_rest_url(args.url) if args.url else ''
+    except ConfigError as exc:
+        print(f'配置错误：{exc}', file=sys.stderr)
+        return 2
     state_dir = resolve_state_dir(profile=args.profile, state_dir_override=args.state_dir)
     store = StateStore(state_dir)
     with InstanceLock(store.lock_path):
         state = store.load_state()
-        if args.url:
-            from agy_knot.config import normalize_rest_url
-
-            state.rest_url = normalize_rest_url(args.url)
+        if state.agent_session_id is not None and state.agent_session_id != args.session_id:
+            print(
+                f'profile={args.profile} 已绑定 agent_session_id={state.agent_session_id}，拒绝改为 {args.session_id}：\n'
+                '游标、待投递记录和房间后台对话都按当前身份保存，直接换 ID 会串用旧状态。\n'
+                f'如需改用 {args.session_id}，请新建 profile：'
+                f'agy-knot connect {args.session_id} --profile <新 profile>',
+                file=sys.stderr,
+            )
+            return 2
+        if target_url and state.rest_url and target_url != state.rest_url:
+            bound_sid = state.agent_session_id if state.agent_session_id is not None else '<未绑定>'
+            print(
+                f'profile={args.profile} 已绑定 Knot 服务 {state.rest_url}（会话 {bound_sid}），'
+                f'拒绝改为 {target_url}：\n'
+                '同一个数字 ID 在不同服务上是不同身份，切换会串用旧状态的游标与收件箱。\n'
+                f'如需使用 {target_url}，请新建 profile：'
+                f'agy-knot connect {args.session_id} --url {target_url} --profile <新 profile>',
+                file=sys.stderr,
+            )
+            return 2
+        if target_url:
+            # 旧状态可能没有记录服务地址：首次补写不算换绑。
+            state.rest_url = target_url
         state.agent_session_id = args.session_id
         if args.session_name:
             state.agent_session_name = args.session_name
         if args.conversation is not None:
             state.agy_conversation_id = args.conversation.strip()
-        state.create_pending = False
         store.save_state(state)
     print(
-        f'已绑定 profile={args.profile} -> agent_session_id={state.agent_session_id} '
-        f'(agy_conversation_id={state.agy_conversation_id or "<未绑定>"})'
+        f'已选择固定 Knot 会话 profile={args.profile} -> agent_session_id={state.agent_session_id} '
+        f'(agy_conversation_id={state.agy_conversation_id or "<未绑定>"})\n'
+        '后续 run 会一直复用这个 ID，不会自动创建或更换。'
     )
-    return 0
-
-
-def _cmd_reset_pending(args: argparse.Namespace) -> int:
-    state_dir = resolve_state_dir(profile=args.profile, state_dir_override=args.state_dir)
-    store = StateStore(state_dir)
-    with InstanceLock(store.lock_path):
-        state = store.load_state()
-        state.create_pending = False
-        store.save_state(state)
-    print(f'已清除 {store.state_path} 中的 create_pending 标记。')
     return 0
 
 
@@ -202,8 +285,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
     print(f'rest_url:            {state.rest_url or "<未初始化>"}')
     print(f'agent_session_id:    {state.agent_session_id if state.agent_session_id is not None else "<未绑定>"}')
     print(f'agent_session_name:  {state.agent_session_name or "-"}')
-    print(f'create_pending:      {state.create_pending}')
-    print(f'agy_conversation_id: {state.agy_conversation_id or "<首次执行时自动绑定>"}')
+    print(f'agy_conversation_id: {state.agy_conversation_id or "<按房间自动绑定>"}')
+    print(f'room_conversations:  {state.room_conversations or "{}"}')
     print(f'cursor:              {state.cursor}')
     print(f'auto_execute_armed:  {state.auto_execute_armed} (baseline={state.arm_baseline_event_id})')
     print(f'inbox_count:         {len(inbox)}')
@@ -261,16 +344,24 @@ def _cmd_trigger(args: argparse.Namespace) -> int:
         dangerously_skip_permissions=args.dangerously_skip_permissions,
     )
 
+    raw_room_id = event.get('room_id')
+    room_key = str(raw_room_id) if raw_room_id is not None else ''
+    conv_id = args.conversation or (
+        state.room_conversations.get(room_key, '') if room_key else state.agy_conversation_id
+    )
     result = asyncio.run(
         run_agy_turn(
             prompt=prompt,
             options=agy_options,
-            conversation_id=args.conversation or state.agy_conversation_id,
+            conversation_id=conv_id,
             read_only=read_only,
         )
     )
-    if result.conversation_id and not state.agy_conversation_id:
-        state.agy_conversation_id = result.conversation_id
+    if result.conversation_id:
+        if room_key:
+            state.room_conversations.setdefault(room_key, result.conversation_id)
+        elif not state.agy_conversation_id:
+            state.agy_conversation_id = result.conversation_id
     state.deliveries[str(args.event_id)] = {
         'status': 'done' if result.ok else 'failed',
         'agy_status': result.status,
@@ -288,8 +379,9 @@ def _cmd_trigger(args: argparse.Namespace) -> int:
 
 
 def _cmd_session_start_hook(args: argparse.Namespace) -> int:
-    """供 Antigravity SessionStart hook 调用：若后台未运行则静默拉起 agy-knot run。"""
+    """供 Antigravity SessionStart hook 调用：注入固定 Knot 会话并在后台拉起监听。"""
     if os.environ.get('AGY_KNOT_CHILD') == '1':
+        print('{}')
         return 0
 
     cwd = Path(args.cwd).expanduser().resolve() if args.cwd else None
@@ -308,42 +400,100 @@ def _cmd_session_start_hook(args: argparse.Namespace) -> int:
     state_dir = resolve_state_dir(profile=args.profile, state_dir_override=args.state_dir)
     store = StateStore(state_dir)
 
-    # 非阻塞探测锁：若已有实例运行则直接跳过，不重复拉起
-    probe_lock = InstanceLock(store.lock_path)
     try:
-        probe_lock.acquire()
-    except LockConflictError:
-        return 0
-    probe_lock.release()
+        state = store.load_state()
+    except (OSError, json.JSONDecodeError, TypeError):
+        # 状态文件损坏时不要卡住 agy 启动；交给后台 run 报错并写 daemon.log。
+        state = None
 
-    agy_knot_bin = shutil.which('agy-knot') or sys.argv[0]
-    cmd = [agy_knot_bin, 'run', '--profile', args.profile, '--cwd', str(cwd)]
-    if args.state_dir:
-        cmd.extend(['--state-dir', args.state_dir])
-    if args.auto_execute:
-        cmd.append('--auto-execute')
-    if args.no_sandbox:
-        cmd.append('--no-sandbox')
-    if args.mode != 'auto':
-        cmd.extend(['--mode', args.mode])
+    should_spawn = state is not None and state.agent_session_id is not None
+    if should_spawn:
+        # 非阻塞探测锁：若已有实例运行则直接跳过，不重复拉起
+        probe_lock = InstanceLock(store.lock_path)
+        try:
+            probe_lock.acquire()
+        except LockConflictError:
+            should_spawn = False
+        else:
+            probe_lock.release()
 
-    state_dir.mkdir(parents=True, exist_ok=True)
-    log_path = state_dir / 'daemon.log'
-    with log_path.open('a', encoding='utf-8') as log_fp:
-        subprocess.Popen(
-            cmd,
-            cwd=str(cwd),
-            stdin=subprocess.DEVNULL,
-            stdout=log_fp,
-            stderr=log_fp,
-            start_new_session=True,
-            close_fds=True,
-        )
+    if should_spawn and state is not None and state.agent_session_id is not None and state.rest_url:
+        # 另一个 profile 可能已经占用了同一个固定 ID：同样不重复拉起。
+        probe_identity = InstanceLock(identity_lock_path(state.rest_url, state.agent_session_id))
+        try:
+            probe_identity.acquire()
+        except LockConflictError:
+            should_spawn = False
+        else:
+            probe_identity.release()
+
+    if should_spawn:
+        agy_knot_bin = shutil.which('agy-knot') or sys.argv[0]
+        cmd = [agy_knot_bin, 'run', '--profile', args.profile, '--cwd', str(cwd)]
+        if args.state_dir:
+            cmd.extend(['--state-dir', args.state_dir])
+        if args.auto_execute:
+            cmd.append('--auto-execute')
+        if args.no_sandbox:
+            cmd.append('--no-sandbox')
+        if args.mode != 'auto':
+            cmd.extend(['--mode', args.mode])
+        if args.mcp_server != DEFAULT_MCP_SERVER_NAME:
+            cmd.extend(['--mcp-server', args.mcp_server])
+
+        state_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(state_dir, 0o700)
+        except OSError:
+            pass
+        log_path = state_dir / 'daemon.log'
+        fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+        with os.fdopen(fd, 'a', encoding='utf-8') as log_fp:
+            subprocess.Popen(
+                cmd,
+                cwd=str(cwd),
+                stdin=subprocess.DEVNULL,
+                stdout=log_fp,
+                stderr=log_fp,
+                start_new_session=True,
+                close_fds=True,
+            )
+
+    print(json.dumps(build_session_start_output(args.profile, state), ensure_ascii=False))
+    return 0
+
+
+def _cmd_pre_tool_hook(args: argparse.Namespace) -> int:
+    """供 Antigravity PreToolUse hook 调用：硬拦截错误的 Knot 会话身份或自动建会话。"""
+    payload: dict[str, Any] = {}
+    if not sys.stdin.isatty():
+        try:
+            raw = json.loads(sys.stdin.read() or '{}')
+            if isinstance(raw, dict):
+                payload = raw
+        except json.JSONDecodeError:
+            payload = {}
+
+    state_dir = resolve_state_dir(profile=args.profile, state_dir_override=args.state_dir)
+    store = StateStore(state_dir)
+    bound_session_id: int | None = None
+    try:
+        bound_session_id = store.load_state().agent_session_id
+    except (OSError, json.JSONDecodeError, TypeError):
+        bound_session_id = None
+
+    result = evaluate_pre_tool_use(
+        payload,
+        expected_server=args.mcp_server,
+        bound_session_id=bound_session_id,
+        profile=args.profile,
+    )
+    print(json.dumps(result, ensure_ascii=False))
     return 0
 
 
 def _cmd_install_hook(args: argparse.Namespace) -> int:
-    """将 SessionStart hook 安全合并写入 ~/.gemini/config/hooks.json（保留已有其他 hook）。"""
+    """将 SessionStart 与 PreToolUse hook 安全合并写入 ~/.gemini/config/hooks.json（保留已有其他 hook）。"""
     hooks_path = Path(args.hooks_file).expanduser()
     hooks_data: dict[str, object] = {}
     if hooks_path.is_file():
@@ -354,24 +504,44 @@ def _cmd_install_hook(args: argparse.Namespace) -> int:
         hooks_data = raw
 
     agy_knot_bin = shutil.which('agy-knot') or str(Path.home() / '.local' / 'bin' / 'agy-knot')
-    cmd_parts = [agy_knot_bin, 'session-start-hook', '--profile', args.profile]
+    start_parts = [agy_knot_bin, 'session-start-hook', '--profile', args.profile]
     if args.state_dir:
-        cmd_parts.extend(['--state-dir', args.state_dir])
+        start_parts.extend(['--state-dir', args.state_dir])
     if args.auto_execute:
-        cmd_parts.append('--auto-execute')
+        start_parts.append('--auto-execute')
     if args.no_sandbox:
-        cmd_parts.append('--no-sandbox')
+        start_parts.append('--no-sandbox')
     if args.mode != 'auto':
-        cmd_parts.extend(['--mode', args.mode])
+        start_parts.extend(['--mode', args.mode])
+    if args.mcp_server != DEFAULT_MCP_SERVER_NAME:
+        start_parts.extend(['--mcp-server', args.mcp_server])
+
+    pre_parts = [agy_knot_bin, 'pre-tool-hook', '--profile', args.profile]
+    if args.state_dir:
+        pre_parts.extend(['--state-dir', args.state_dir])
+    if args.mcp_server != DEFAULT_MCP_SERVER_NAME:
+        pre_parts.extend(['--mcp-server', args.mcp_server])
 
     hooks_data['agy-knot'] = {
         'SessionStart': [
             {
                 'type': 'command',
-                'command': shlex.join(cmd_parts),
+                'command': shlex.join(start_parts),
                 'timeout': 10,
             }
-        ]
+        ],
+        'PreToolUse': [
+            {
+                'matcher': 'call_mcp_tool',
+                'hooks': [
+                    {
+                        'type': 'command',
+                        'command': shlex.join(pre_parts),
+                        'timeout': 10,
+                    }
+                ],
+            }
+        ],
     }
 
     hooks_path.parent.mkdir(parents=True, exist_ok=True)
@@ -388,7 +558,10 @@ def _cmd_install_hook(args: argparse.Namespace) -> int:
             pass
         raise
 
-    print(f'已写入 SessionStart hook 到 {hooks_path}（profile={args.profile} auto_execute={args.auto_execute}）')
+    print(
+        f'已写入 SessionStart 与 PreToolUse hook 到 {hooks_path} '
+        f'（profile={args.profile} auto_execute={args.auto_execute}）'
+    )
     return 0
 
 
@@ -431,7 +604,6 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_flags(p_run)
     _add_agy_flags(p_run)
     p_run.add_argument('--url', default=None, help='Knot 基址（默认从 KNOT_REST_URL 或 mcp_config.json 读取）')
-    p_run.add_argument('--session-name', default=None, help='首次自动创建 Knot 会话时的名称')
     p_run.add_argument(
         '--auto-execute',
         action='store_true',
@@ -439,17 +611,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.set_defaults(func=_cmd_run)
 
-    p_connect = sub.add_parser('connect', help='显式绑定一个已有的 Knot agent_session_id')
+    p_connect = sub.add_parser('connect', help='显式选定并长期复用一个已有的 Knot agent_session_id')
     _add_common_flags(p_connect)
     p_connect.add_argument('session_id', type=int, help='已创建的 Knot agent_session_id')
     p_connect.add_argument('--session-name', default='', help='可选：记录会话名称')
     p_connect.add_argument('--url', default=None, help='可选：记录 Knot 基址')
     p_connect.add_argument('--conversation', default=None, help='可选：同时绑定 agy conversation ID')
     p_connect.set_defaults(func=_cmd_connect)
-
-    p_reset = sub.add_parser('reset-pending', help='清除 create_pending 标记（仅在确认服务端未重复建会话后使用）')
-    _add_common_flags(p_reset)
-    p_reset.set_defaults(func=_cmd_reset_pending)
 
     p_status = sub.add_parser('status', help='查看当前 profile 绑定与游标状态')
     _add_common_flags(p_status)
@@ -468,15 +636,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_trigger.add_argument('--force-execute', action='store_true', help='对非 mention.execute 事件强制按执行提示触发')
     p_trigger.set_defaults(func=_cmd_trigger)
 
-    p_hook = sub.add_parser('session-start-hook', help='供 Antigravity SessionStart hook 调用的后台自启入口')
+    p_hook = sub.add_parser('session-start-hook', help='供 Antigravity SessionStart hook 调用的注入与后台自启入口')
     _add_common_flags(p_hook)
     p_hook.add_argument('--cwd', default=None, help='覆盖工作目录（默认取 hook stdin 的 workspacePaths[0]）')
     p_hook.add_argument('--auto-execute', action='store_true', help='后台拉起时开启 mention.execute 自动执行')
     p_hook.add_argument('--mode', default='auto', choices=('auto', 'accept-edits', 'plan'), help='agy 执行模式（默认 auto）')
     p_hook.add_argument('--no-sandbox', action='store_true', help='关闭 agy 终端沙盒')
+    p_hook.add_argument(
+        '--mcp-server', default=DEFAULT_MCP_SERVER_NAME, help='mcp_config.json 中的 server 名称（默认 knot）'
+    )
     p_hook.set_defaults(func=_cmd_session_start_hook)
 
-    p_install_hook = sub.add_parser('install-hook', help='将 SessionStart 自动拉起 hook 写入 ~/.gemini/config/hooks.json')
+    p_pre_hook = sub.add_parser('pre-tool-hook', help='供 Antigravity PreToolUse hook 调用的 Knot MCP 身份守卫')
+    _add_common_flags(p_pre_hook)
+    p_pre_hook.add_argument('--mcp-server', default=DEFAULT_MCP_SERVER_NAME, help='mcp_config.json 中的 server 名称（默认 knot）')
+    p_pre_hook.set_defaults(func=_cmd_pre_tool_hook)
+
+    p_install_hook = sub.add_parser('install-hook', help='将 SessionStart 与 PreToolUse hook 写入 ~/.gemini/config/hooks.json')
     _add_common_flags(p_install_hook)
     p_install_hook.add_argument(
         '--hooks-file',
@@ -486,6 +662,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_install_hook.add_argument('--auto-execute', action='store_true', help='自启时开启 mention.execute 自动执行')
     p_install_hook.add_argument('--mode', default='auto', choices=('auto', 'accept-edits', 'plan'), help='agy 执行模式（默认 auto）')
     p_install_hook.add_argument('--no-sandbox', action='store_true', help='关闭 agy 终端沙盒')
+    p_install_hook.add_argument('--mcp-server', default=DEFAULT_MCP_SERVER_NAME, help='mcp_config.json 中的 server 名称（默认 knot）')
     p_install_hook.set_defaults(func=_cmd_install_hook)
 
     return parser

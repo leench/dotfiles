@@ -29,12 +29,22 @@ class KnotAuth:
     source: str  # 'env' 或 'mcp_config'
 
 
+_LOCALHOST_HOSTS = frozenset({'localhost', '127.0.0.1', '::1'})
+
+
 def normalize_rest_url(raw: str) -> str:
-    """规范化 Knot 服务基址，去除 /mcp 后缀和末尾斜杠。"""
+    """规范化 Knot 服务基址，去除 /mcp 后缀和末尾斜杠；远程地址强制 HTTPS。"""
     text = raw.strip().rstrip('/')
     parsed = urlparse(text)
     if parsed.scheme not in ('http', 'https') or not parsed.netloc:
         raise ConfigError(f'无效的 Knot 服务地址：{raw!r}')
+    if parsed.scheme == 'http':
+        host = (parsed.hostname or '').lower()
+        if host not in _LOCALHOST_HOSTS or os.environ.get('KNOT_ALLOW_INSECURE_LOCALHOST') != '1':
+            raise ConfigError(
+                f'拒绝明文 http 地址 {raw!r}：远程服务必须使用 https；'
+                '本机回环调试需显式设置 KNOT_ALLOW_INSECURE_LOCALHOST=1'
+            )
     path = parsed.path.rstrip('/').removesuffix('/mcp')
     return f'{parsed.scheme}://{parsed.netloc}{path}'.rstrip('/')
 

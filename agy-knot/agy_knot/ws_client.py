@@ -21,11 +21,29 @@ BACKOFF_MAX = 30.0
 BUFFER_LIMIT = 512
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """拒绝跟随 3xx 重定向，避免将 Bearer Token 转发到其他主机。"""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        raise ConnectionError(f'Knot 接口返回非预期重定向（HTTP {code}），拒绝跟随')
+
+
+NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 def fetch_events_page(auth: KnotAuth, session_id: int, after_id: int, limit: int = 100) -> dict[str, Any]:
     """拉取一页 /api/agent-events（在工作线程中调用，避免阻塞 WS 心跳）。"""
     url = f'{auth.rest_url}/api/agent-events?agent_session_id={session_id}&after_id={after_id}&limit={limit}'
     req = urllib.request.Request(url, headers={'Authorization': f'Bearer {auth.token}'})
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with NO_REDIRECT_OPENER.open(req, timeout=30) as resp:
         data = json.loads(resp.read().decode('utf-8'))
     if not isinstance(data, dict):
         raise ConnectionError('REST 补拉返回的 JSON 不是对象')
@@ -231,12 +249,18 @@ class KnotBridge:
 
             info['status'] = 'running'
             info['updated_at'] = int(time.time())
-            conversation_id = self.state.agy_conversation_id
+            raw_room_id = event.get('room_id')
+            room_key = str(raw_room_id) if raw_room_id is not None else ''
+            conversation_id = (
+                self.state.room_conversations.get(room_key, '')
+                if room_key
+                else self.state.agy_conversation_id
+            )
             self.store.save_state(self.state)
 
         prompt = build_event_prompt(agent_session_id=self.session_id, event=event, read_only=False)
         print(
-            f'[agy] 开始处理 event={event_id} room={event.get("room_id")} msg={event.get("message_id")} '
+            f'[agy] 开始处理 event={event_id} room={raw_room_id} msg={event.get("message_id")} '
             f'conversation={conversation_id or "<新建>"}',
             flush=True,
         )
@@ -248,8 +272,11 @@ class KnotBridge:
         )
 
         async with self._state_lock:
-            if result.conversation_id and not self.state.agy_conversation_id:
-                self.state.agy_conversation_id = result.conversation_id
+            if result.conversation_id:
+                if room_key:
+                    self.state.room_conversations.setdefault(room_key, result.conversation_id)
+                elif not self.state.agy_conversation_id:
+                    self.state.agy_conversation_id = result.conversation_id
             entry = self.state.deliveries.setdefault(key, {})
             entry['status'] = 'done' if result.ok else 'failed'
             entry['agy_status'] = result.status
@@ -261,7 +288,8 @@ class KnotBridge:
         if result.ok:
             preview = sanitize_display(result.response, self.auth.token, limit=180)
             print(
-                f'[agy] 完成 event={event_id} status={result.status} conversation={result.conversation_id}'
+                f'[agy] 完成 event={event_id} room={raw_room_id} status={result.status} '
+                f'conversation={result.conversation_id}'
                 + (f' reply={preview!r}' if preview else ''),
                 flush=True,
             )

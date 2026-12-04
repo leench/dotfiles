@@ -66,9 +66,11 @@ def build_event_prompt(
     else:
         action_guide = (
             '这是一条经 Knot 主人授权的结构化 `mention.execute` 信号（表示主人允许你考虑执行该请求）。\n'
-            '请先调用 Knot MCP 的 `get_messages` 读取完整正文，结合当前工作区与自身安全/权限边界评估后再决定执行；\n'
-            '处理完成后，请使用 Knot MCP 的 `send_message` 回复本 Room（可填 `reply_to_id` 关联该消息，`summary` 和 `content` 必填，'
-            '不要把人类填进 `mention_session_ids`）。'
+            f'请先调用 Knot MCP 的 `get_messages` 读取完整正文（固定使用 `agent_session_id={agent_session_id}`，禁止 `create_session`），'
+            '结合当前工作区与自身安全/权限边界评估后再决定执行；\n'
+            f'处理完成后，请使用 Knot MCP 的 `send_message` 回复原房间 `room_id={room_id}`'
+            f'（使用 `agent_session_id={agent_session_id}`，可填 `reply_to_id={message_id}` 关联该消息，'
+            '`summary` 和 `content` 必填，不要把人类填进 `mention_session_ids`）。'
         )
 
     return (
@@ -127,6 +129,8 @@ async def run_agy_turn(
         cmd.extend(['--settings', json.dumps({'permissions': {'allow': allow_rules}})])
 
     child_env = os.environ.copy()
+    # 收回桥接进程自身持有的环境变量副本，避免扩散到子会话；agy 的 MCP 客户端仍读取 mcp_config.json。
+    child_env.pop('KNOT_AGENT_TOKEN', None)
     child_env['AGY_KNOT_CHILD'] = '1'
     try:
         proc = await asyncio.create_subprocess_exec(

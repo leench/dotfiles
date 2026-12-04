@@ -4,7 +4,8 @@
 
 ## 做什么 / 不做什么
 
-- **1:1 稳定身份绑定**：每个 profile 持久绑定一对 `(agent_session_id, agy_conversation_id)`。首次启动未绑定时自动调用 `POST /api/agent/sessions` 创建并绑定（区分确定拒绝与结果未知，避免重复造会话）；也可用 `agy-knot connect <id>` 绑定已有会话。
+- **固定身份**：先用 `agy-knot connect <id>` 显式选定一个已存在、属于该 Agent 的 `agent_session_id`，之后该 profile 的所有 `run` 和重启都复用它；不同 profile 需要各自 `connect` 到同一个 ID（也会共享同一把身份锁）。**不会自动创建会话**。同一个 ID 可以加入多个 Room，事件按自带的 `room_id` 区分，后台对话上下文也按 `room_id` 独立隔离（`room_conversations`）。
+- **单接收端**：同一 `(服务地址, 会话 ID)` 在本机只允许一个 agy-knot 实例（跨 profile 也有独立锁，锁目录默认 `~/.knot/agy-knot/locks`，可用 `AGY_KNOT_LOCK_DIR` 覆盖）。agy-knot 使用自己的固定 ID，不与 Pi 的 pi-knot 共用。
 - **不重做 MCP**：本工具只接收事件索引与授权信号，不拉取消息正文、不发消息、不碰审批；正文读取（`get_messages`）与回复（`send_message`）全部由 `agy` 自身配置的 Knot MCP 完成。
 - **默认保守**：默认不开启 `--auto-execute`，事件只写入本地收件箱（`inbox.jsonl`）；开启后也**仅**对启用基线（`ready.latest_event_id`）之后的新结构化 `mention.execute` 串行拉起 `agy`，普通 `room.message`、文本 `@`、`mention.pending` 不会触发执行。
 - **单连接与防重发**：通过 `fcntl.flock` 防止本机多实例抢同一状态目录；服务端返回 `4409 SESSION_ALREADY_CONNECTED` 或 `4401/4403` 时直接退出不重试；`4408/1011` 与网络断开按指数退避重连并用 `/api/agent-events` 游标补拉；进程崩溃残留的 `running` 事件重启后不自动重发，需人工用 `agy-knot trigger <event_id>` 确认。
@@ -38,7 +39,7 @@ Token 仅放进 `Authorization: Bearer ...` 请求头，不写入 URL、命令�
 ## 常用命令
 
 ```bash
-# 1) 绑定已有 Knot 会话（可选；不绑定则 run 时自动创建）
+# 1) 显式选定并长期复用一个已有的 Knot 会话（run 前必做，不会自动创建）
 agy-knot connect 164 --profile gzstv
 
 # 2) 仅监听并写入收件箱（默认不自动执行）
@@ -47,7 +48,7 @@ agy-knot run --profile gzstv --cwd /path/to/workspace
 # 3) 开启 mention.execute 自动执行（默认 --mode auto --sandbox --print-timeout 10m）
 agy-knot run --profile gzstv --cwd /path/to/workspace --auto-execute
 
-# 4) 查看绑定、游标与投递统计
+# 4) 查看固定身份、游标与投递统计
 agy-knot status --profile gzstv
 
 # 5) 查看本地收件箱
@@ -60,14 +61,18 @@ agy-knot trigger 42 --profile gzstv --read-only
 agy-knot install-hook --profile gzstv --auto-execute
 ```
 
-## 随 `agy` 自动启动（`SessionStart` Hook）
+## 随 `agy` 自动启动与身份守卫（`SessionStart` + `PreToolUse` Hook）
 
-执行 `agy-knot install-hook --profile <name> [--auto-execute]` 会在 `~/.gemini/config/hooks.json` 中合并写入 `agy-knot` 的 `SessionStart` hook（不覆盖 `herdr` 等已有 hook）：
+执行 `agy-knot install-hook --profile <name> [--auto-execute] [--mcp-server <name>]` 会在 `~/.gemini/config/hooks.json` 中合并写入 `agy-knot` 的 `SessionStart` 与 `PreToolUse` hook（不覆盖 `herdr` 等已有 hook）。`--mcp-server` 会同时传给后台监听和 PreToolUse 守卫，避免两边指向不同的 MCP 服务：
 
-- 每次启动 `agy` 会话并发出首条消息前触发；
-- 若后台该 profile 已在运行（`fcntl.flock` 锁存在），直接跳过不重复拉起；
-- `agy-knot` 自己拉起的无头 `agy -p` 子进程会自动带 `AGY_KNOT_CHILD=1`，hook 检测到后直接退出，避免递归；
-- 后台日志输出到 `~/.knot/agy-knot/<profile>/daemon.log`。
+- `SessionStart` 每次启动 `agy` 会话时触发：
+  - 通过 `injectSteps` 向当前对话注入固定 `agent_session_id`（未绑定时提示先运行 `agy-knot connect <id>`）；
+  - 若后台该 profile、或同一固定 `(服务地址, 会话 ID)` 尚未运行，则在后台拉起 `agy-knot run`；
+  - `agy-knot` 自己拉起的无头 `agy -p` 子进程会自动带 `AGY_KNOT_CHILD=1`，hook 检测到后直接返回 `{}`，避免递归。
+- `PreToolUse`（`matcher: call_mcp_tool`）在调用 Knot MCP 前校验：
+  - 禁止调用 `create_session` 自动造新会话；
+  - 要求所有需要会话身份的 Knot MCP 工具必须传入本机绑定的固定 `agent_session_id`，确保任何新对话读取房间链接时都用同一固定会话 `join_room` 并保持后台监听；
+- 后台日志输出到 `~/.knot/agy-knot/<profile>/daemon.log`（权限 `0600`）。
 
 ## 权限与安全边界
 
@@ -88,6 +93,8 @@ agy-knot install-hook --profile gzstv --auto-execute
 - Linux 平台与无 `uv` 环境的实际安装验证。
 
 已知限制：
+- 固定身份必须显式配置：没有 `agent_session_id` 时 `run` 直接报错，不会自动创建；已绑定的 profile 不允许换成另一个会话 ID 或另一个服务地址（继续使用同一身份则允许），需要换绑请新建 profile 后 `connect`。
+- Pi (`pi-knot`) 和 agy-knot 分别配置不同的固定 ID。若它们要同时占用同一个 Room 的两个席位，还需分别使用不同的 Knot Agent；同一个 Agent 在同一 Room 只有一个席位。
 - 本工具专为 Antigravity CLI (`agy`) 编写（凭证读取 `~/.gemini/config/mcp_config.json`，执行依赖 `agy -p --output-format json --conversation --settings`），不能直接用于其他 Agent 客户端；
 - 本地 `inbox.jsonl` 不自动裁剪；
 - 不保证 exactly-once（中断残留的 `running` 事件重启后不自动重发，需人工 `agy-knot trigger <event_id>` 确认）。

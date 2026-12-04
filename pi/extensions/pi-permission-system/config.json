@@ -2,7 +2,6 @@
   "$schema": "https://raw.githubusercontent.com/gotgenes/pi-packages/main/packages/pi-permission-system/schemas/permissions.schema.json",
   "debugLog": false,
   "permissionReviewLog": true,
-  "yoloMode": true,
   "doublePressToConfirm": false,
   "piInfrastructureReadPaths": [
     "~/.pi/**",
@@ -21,6 +20,13 @@
     "grep": "allow",
     "find": "allow",
     "ls": "allow",
+    "codemode": "allow",
+    "subagents_enable": "allow",
+    "web_enable": "allow",
+    "web_search": "allow",
+    "source_check": "allow",
+    "fetch_content": "allow",
+    "get_search_content": "allow",
     "write": {
       "*": "ask",
       "migrations": {
@@ -111,6 +117,8 @@
       "df *": "allow",
       "tree *": "allow",
       "which *": "allow",
+      "command -v *": "allow",
+      "git --version": "allow",
       "type *": "allow",
       "grep *": "allow",
       "rg *": "allow",
