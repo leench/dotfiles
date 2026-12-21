@@ -387,3 +387,7 @@ export ONNXRUNTIME_NODE_INSTALL=skip
 if [[ -r "$HOME/.local/bin/env" ]]; then
     . "$HOME/.local/bin/env"
 fi
+
+
+# Added by Antigravity CLI installer
+export PATH="/home/niri/.local/bin:$PATH"
