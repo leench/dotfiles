@@ -6,14 +6,19 @@ set op_id "cuuehvgv4d7bmktaotrnkdkiae"
 # --- --- --- ---
 
 proc get_otp {} {
-    global op_id otp
-    if {[info exists otp] && $otp ne ""} {
-        return $otp
+    global op_id
+    # 每次提示都重新获取；仅重试 op 的临时网络错误。
+    for {set attempt 1} {$attempt <= 3} {incr attempt} {
+        if {![catch {exec op item get $op_id --otp} result]} {
+            return [string trim $result]
+        }
+        if {$attempt == 3 || ![regexp -nocase {\mEOF\M|i/o timeout|timed out|context deadline exceeded|connection reset by peer|TLS handshake timeout} $result]} {
+            puts stderr "获取 OTP 失败：$result"
+            exit 1
+        }
+        puts stderr "1Password 网络异常，${attempt} 秒后重试..."
+        after [expr {$attempt * 1000}]
     }
-
-    # 仅在远端实际要求 OTP 时才访问 1Password。
-    set otp [string trim [exec op item get $op_id --otp]]
-    return $otp
 }
 
 # 2. 发起 SSH 连接并在认证完成后直接后台化，不进入交互 shell
