@@ -1,5 +1,4 @@
 # Pi packages managed by dotfiles. Keep npm package versions unpinned.
-npm:@cortexkit/pi-magic-context
 npm:pi-web-access
 npm:@gotgenes/pi-permission-system
 npm:pi-zentui
