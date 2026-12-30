@@ -1,0 +1,16 @@
+{
+  "ssh-workspace-session": {
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|ssh_.*|.*_ssh_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/inject_session.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

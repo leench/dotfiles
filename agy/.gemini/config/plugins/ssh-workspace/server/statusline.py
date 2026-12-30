@@ -5,30 +5,54 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
+from typing import Optional
 
 
-def _is_pid_alive(pid: int) -> bool:
-    """Return True if the given PID exists (or permission denied)."""
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+def _normalize_session_id(session_id: Optional[str]) -> str:
+    """Normalize a conversation/session ID to a safe filename stem."""
+    raw = (session_id or "").strip()
+    if not raw:
+        return "default"
+    sanitized = re.sub(r"[^A-Za-z0-9._-]", "_", raw)
+    sanitized = sanitized.lstrip(".")[:128]
+    return sanitized or "default"
+
+
+def _control_dir() -> str:
+    env_dir = (os.environ.get("SSH_WORKSPACE_CONTROL_DIR") or "").strip()
+    if env_dir:
+        return os.path.expanduser(env_dir)
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return f"/tmp/agy-ssh-mcp-{uid}"
 
 
 def main() -> int:
     try:
-        sys.stdin.read()
+        raw_stdin = sys.stdin.read()
     except OSError:
-        pass
+        return 0
 
-    uid = os.getuid() if hasattr(os, "getuid") else 0
-    state_path = f"/tmp/agy-ssh-mcp-{uid}/state.json"
+    if not raw_stdin.strip():
+        return 0
+
+    try:
+        payload = json.loads(raw_stdin)
+    except ValueError:
+        return 0
+
+    if not isinstance(payload, dict):
+        return 0
+
+    raw_sid = str(
+        payload.get("conversation_id") or payload.get("session_id") or ""
+    ).strip()
+    if not raw_sid:
+        return 0
+
+    safe_sid = _normalize_session_id(raw_sid)
+    state_path = os.path.join(_control_dir(), "sessions", f"{safe_sid}.json")
 
     try:
         with open(state_path, "r", encoding="utf-8") as fh:
@@ -44,11 +68,6 @@ def main() -> int:
     alias = str(data.get("alias") or "").strip()
     if not host or not cwd:
         return 0
-
-    pid = data.get("pid")
-    if isinstance(pid, int) and not isinstance(pid, bool):
-        if not _is_pid_alive(pid):
-            return 0
 
     if alias:
         label = f"\033[1m{alias}\033[0m ({host})"

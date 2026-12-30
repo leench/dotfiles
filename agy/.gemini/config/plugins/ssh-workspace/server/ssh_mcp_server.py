@@ -32,8 +32,36 @@ MAX_SEARCH_RESULTS = 500
 PRUNE_DIRS = (".git", "node_modules", "__pycache__", ".venv")
 
 
+def _is_pid_alive(pid: Any) -> bool:
+    """Return True if the given PID exists (or permission denied)."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _normalize_session_id(session_id: Optional[str]) -> str:
+    """Normalize a conversation/session ID to a safe filename stem."""
+    raw = (session_id or "").strip()
+    if not raw:
+        return "default"
+    sanitized = re.sub(r"[^A-Za-z0-9._-]", "_", raw)
+    sanitized = sanitized.lstrip(".")[:128]
+    return sanitized or "default"
+
+
 def _control_dir() -> str:
     """Return per-user ControlMaster socket directory path."""
+    env_dir = (os.environ.get("SSH_WORKSPACE_CONTROL_DIR") or "").strip()
+    if env_dir:
+        return os.path.expanduser(env_dir)
     uid = os.getuid() if hasattr(os, "getuid") else 0
     return f"/tmp/agy-ssh-mcp-{uid}"
 
@@ -49,14 +77,25 @@ def _ensure_control_dir() -> str:
     return ctrl_dir
 
 
+def _sessions_dir() -> str:
+    """Return the per-session state directory with 0700 permissions."""
+    sdir = os.path.join(_ensure_control_dir(), "sessions")
+    os.makedirs(sdir, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(sdir, 0o700)
+    except OSError:
+        pass
+    return sdir
+
+
+def _session_state_path(session_id: str) -> str:
+    """Return the state file path for a specific session ID."""
+    return os.path.join(_sessions_dir(), f"{_normalize_session_id(session_id)}.json")
+
+
 def _control_path() -> str:
     """Return the SSH ControlPath template."""
     return os.path.join(_ensure_control_dir(), "cm-%C")
-
-
-def _state_file_path() -> str:
-    """Return the per-user runtime state file path for statusline integration."""
-    return os.path.join(_ensure_control_dir(), "state.json")
 
 
 def _aliases_file_path() -> Path:
@@ -259,25 +298,50 @@ def _truncate_text(text: str, limit: int) -> tuple[str, bool]:
 
 
 class SshSessionState:
-    """In-memory state and SSH execution helpers for the MCP server."""
+    """Per-session state and SSH execution helpers for the MCP server."""
 
     def __init__(self) -> None:
-        self.current_host: Optional[str] = None
-        self.current_cwd: Optional[str] = None
-        self.current_alias: Optional[str] = None
+        self.sessions: dict[str, dict[str, Any]] = {}
         self.host_homes: dict[str, str] = {}
         self.host_has_rg: dict[str, bool] = {}
 
-    def _write_state_file(self) -> None:
-        """Atomically persist active host/cwd and server PID for TUI statusline."""
-        if not self.current_host:
-            return
-        state_path = _state_file_path()
+    def _get_session(
+        self, session_id: Optional[str] = None
+    ) -> tuple[str, Optional[dict[str, Any]]]:
+        """Resolve normalized session ID and load binding from memory or disk."""
+        sid = _normalize_session_id(session_id)
+        if sid in self.sessions:
+            return sid, self.sessions[sid]
+        path = _session_state_path(sid)
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return sid, None
+        if not isinstance(data, dict):
+            return sid, None
+        host = str(data.get("host") or "").strip()
+        if not host:
+            return sid, None
+        cwd = str(data.get("cwd") or "").strip()
+        alias_raw = str(data.get("alias") or "").strip()
+        binding: dict[str, Any] = {
+            "host": host,
+            "cwd": cwd,
+            "alias": alias_raw or None,
+        }
+        self.sessions[sid] = binding
+        return sid, binding
+
+    def _write_session_file(self, sid: str, binding: dict[str, Any]) -> None:
+        """Atomically persist session host/cwd/alias and server PID."""
+        state_path = _session_state_path(sid)
         tmp_path = f"{state_path}.tmp.{os.getpid()}"
         payload = {
-            "host": self.current_host,
-            "cwd": self.current_cwd or "",
-            "alias": self.current_alias or "",
+            "session_id": sid,
+            "host": binding["host"],
+            "cwd": binding.get("cwd") or "",
+            "alias": binding.get("alias") or "",
             "pid": os.getpid(),
             "updated_at": int(time.time()),
         }
@@ -292,37 +356,141 @@ class SshSessionState:
             except OSError:
                 pass
 
-    def _clear_state_file(self) -> None:
-        """Remove the runtime state file only if owned by this process or missing PID."""
-        state_path = _state_file_path()
+    def _remove_session_file(self, sid: str) -> None:
+        """Remove the persisted state file for a session ID."""
         try:
-            with open(state_path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        except (OSError, ValueError):
+            os.remove(_session_state_path(sid))
+        except OSError:
+            pass
+
+    def _prune_stale_session_files(self, max_age_seconds: int = 7 * 86400) -> None:
+        """Remove stale session files whose owning PID is no longer alive."""
+        sdir = _sessions_dir()
+        now = time.time()
+        try:
+            names = os.listdir(sdir)
+        except OSError:
             return
-        owner_pid = data.get("pid") if isinstance(data, dict) else None
-        if owner_pid is None or owner_pid == os.getpid():
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            fpath = os.path.join(sdir, name)
             try:
-                os.remove(state_path)
-            except OSError:
-                pass
+                stat_res = os.stat(fpath)
+                if now - stat_res.st_mtime < max_age_seconds:
+                    continue
+                with open(fpath, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            pid = data.get("pid") if isinstance(data, dict) else None
+            if not _is_pid_alive(pid):
+                try:
+                    os.remove(fpath)
+                except OSError:
+                    pass
 
-    def _target_host(self, host: Optional[str]) -> str:
-        target = (host or "").strip() or self.current_host
-        if not target:
-            raise ValueError(
-                "No SSH host connected. Call ssh_connect(host) first, "
-                "or call ssh_list_hosts() to inspect ~/.ssh/config."
-            )
-        return target
+    def _list_all_session_records(self) -> list[dict[str, Any]]:
+        """Merge in-memory and on-disk session records."""
+        records: dict[str, dict[str, Any]] = {}
+        sdir = _sessions_dir()
+        try:
+            names = sorted(os.listdir(sdir))
+        except OSError:
+            names = []
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            fpath = os.path.join(sdir, name)
+            try:
+                with open(fpath, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            sid = _normalize_session_id(str(data.get("session_id") or name[:-5]))
+            host = str(data.get("host") or "").strip()
+            if not host:
+                continue
+            pid = data.get("pid")
+            records[sid] = {
+                "session_id": sid,
+                "host": host,
+                "cwd": str(data.get("cwd") or "").strip(),
+                "alias": str(data.get("alias") or "").strip() or None,
+                "pid": pid if isinstance(pid, int) and not isinstance(pid, bool) else None,
+                "alive": _is_pid_alive(pid),
+            }
+        my_pid = os.getpid()
+        for sid, binding in self.sessions.items():
+            records[sid] = {
+                "session_id": sid,
+                "host": binding["host"],
+                "cwd": binding.get("cwd") or "",
+                "alias": binding.get("alias") or None,
+                "pid": my_pid,
+                "alive": True,
+            }
+        return [records[k] for k in sorted(records)]
 
-    def _target_cwd(self, host: str, cwd: Optional[str] = None) -> str:
+    def _has_other_live_sessions_for_host(self, host: str, exclude_sid: str) -> bool:
+        """Return True if another live session (in-memory or on-disk) uses host."""
+        for sid, binding in self.sessions.items():
+            if sid != exclude_sid and binding.get("host") == host:
+                return True
+        sdir = _sessions_dir()
+        try:
+            names = os.listdir(sdir)
+        except OSError:
+            return False
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            fpath = os.path.join(sdir, name)
+            try:
+                with open(fpath, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            sid = _normalize_session_id(str(data.get("session_id") or name[:-5]))
+            if sid == exclude_sid:
+                continue
+            if str(data.get("host") or "").strip() == host and _is_pid_alive(data.get("pid")):
+                return True
+        return False
+
+    def _target_host(
+        self, host: Optional[str], session_id: Optional[str] = None
+    ) -> str:
+        explicit = (host or "").strip()
+        if explicit:
+            return explicit
+        sid, binding = self._get_session(session_id)
+        if binding and binding.get("host"):
+            return str(binding["host"])
+        raise ValueError(
+            f"No SSH host connected for session '{sid}'. Call ssh_connect(host) first, "
+            "or call ssh_list_hosts() to inspect ~/.ssh/config."
+        )
+
+    def _target_cwd(
+        self, host: str, cwd: Optional[str] = None, session_id: Optional[str] = None
+    ) -> str:
         home = self.host_homes.get(host)
+        _, binding = self._get_session(session_id)
+        session_cwd = (
+            str(binding.get("cwd") or "")
+            if binding and binding.get("host") == host
+            else ""
+        )
         if cwd is not None and cwd.strip():
-            base = self.current_cwd if host == self.current_host and self.current_cwd else (home or "/")
+            base = session_cwd or home or "/"
             return _resolve_remote_path(cwd, base, home)
-        if host == self.current_host and self.current_cwd:
-            return self.current_cwd
+        if session_cwd:
+            return session_cwd
         return home or "/"
 
     def _run_ssh(
@@ -384,7 +552,10 @@ class SshSessionState:
 
     # ---- Tool implementations ----
 
-    def list_hosts(self) -> str:
+    def list_hosts(self, session_id: Optional[str] = None) -> str:
+        _, binding = self._get_session(session_id)
+        current_alias = binding.get("alias") if binding else None
+        current_host = binding.get("host") if binding else None
         aliases = _load_aliases()
         lines: list[str] = []
         if aliases:
@@ -392,7 +563,7 @@ class SshSessionState:
             for name in sorted(aliases):
                 entry = aliases[name]
                 cwd_disp = entry["cwd"] or "~"
-                marker = " [connected]" if name == self.current_alias else ""
+                marker = " [connected]" if name == current_alias else ""
                 lines.append(f"- {name} -> {entry['host']}:{cwd_disp}{marker}")
         else:
             lines.append(f"No workspace aliases configured ({_aliases_file_path()}).")
@@ -418,7 +589,7 @@ class SshSessionState:
             if item["proxyjump"]:
                 details.append(f"ProxyJump={item['proxyjump']}")
             suffix = f" ({', '.join(details)})" if details else ""
-            marker = " [connected]" if item["host"] == self.current_host else ""
+            marker = " [connected]" if item["host"] == current_host else ""
             lines.append(f"- {item['host']}{suffix}{marker}")
         return "\n".join(lines)
 
@@ -451,11 +622,14 @@ class SshSessionState:
         _save_aliases(aliases)
         return f"Removed alias '{alias_name}' from {_aliases_file_path()}."
 
-    def connect(self, host: str, cwd: Optional[str] = None) -> str:
+    def connect(
+        self, host: str, cwd: Optional[str] = None, session_id: Optional[str] = None
+    ) -> str:
         host_input = (host or "").strip()
         if not host_input:
             raise ValueError("'host' is required.")
 
+        sid = _normalize_session_id(session_id)
         aliases = _load_aliases()
         resolved_alias: Optional[str] = None
         actual_host = host_input
@@ -502,16 +676,21 @@ class SshSessionState:
         remote_home, resolved_cwd, uname_info, rg_flag = lines[0], lines[1], lines[2], lines[3]
         has_rg = rg_flag == "1"
 
-        self.current_host = actual_host
-        self.current_cwd = resolved_cwd
-        self.current_alias = resolved_alias
+        binding: dict[str, Any] = {
+            "host": actual_host,
+            "cwd": resolved_cwd,
+            "alias": resolved_alias,
+        }
+        self.sessions[sid] = binding
         self.host_homes[actual_host] = remote_home
         self.host_has_rg[actual_host] = has_rg
-        self._write_state_file()
+        self._write_session_file(sid, binding)
+        self._prune_stale_session_files()
 
         alias_line = f"Alias: {resolved_alias}\n" if resolved_alias else ""
         return (
             f"Connected to {actual_host}\n"
+            f"Session: {sid}\n"
             f"{alias_line}"
             f"Remote CWD: {resolved_cwd}\n"
             f"Remote Home: {remote_home}\n"
@@ -519,33 +698,76 @@ class SshSessionState:
             f"ripgrep (rg) available: {'yes' if has_rg else 'no (using grep fallback)'}"
         )
 
-    def status(self) -> str:
-        if not self.current_host:
-            return "Status: disconnected (no active SSH host)."
+    def status(
+        self, session_id: Optional[str] = None, all_sessions: bool = False
+    ) -> str:
+        sid, binding = self._get_session(session_id)
+        parts: list[str] = []
+        if not binding:
+            parts.append(f"Status: disconnected (no active SSH host for session '{sid}').")
+        else:
+            host = str(binding["host"])
+            cwd = str(binding.get("cwd") or "")
+            alias = binding.get("alias")
+            check_cmd = _base_ssh_args() + ["-O", "check", host]
+            proc = subprocess.run(
+                check_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10,
+                check=False,
+            )
+            cm_msg = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
+            alive = proc.returncode == 0
+            alias_line = f"Alias: {alias}\n" if alias else ""
+            parts.append(
+                f"Status: connected\n"
+                f"Session: {sid}\n"
+                f"{alias_line}"
+                f"Host: {host}\n"
+                f"Remote CWD: {cwd or '(unknown)'}\n"
+                f"ControlMaster: {'active' if alive else 'inactive'} ({cm_msg})"
+            )
 
-        check_cmd = _base_ssh_args() + ["-O", "check", self.current_host]
-        proc = subprocess.run(
-            check_cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=10,
-            check=False,
-        )
-        cm_msg = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
-        alive = proc.returncode == 0
-        alias_line = f"Alias: {self.current_alias}\n" if self.current_alias else ""
-        return (
-            f"Status: connected\n"
-            f"{alias_line}"
-            f"Host: {self.current_host}\n"
-            f"Remote CWD: {self.current_cwd or '(unknown)'}\n"
-            f"ControlMaster: {'active' if alive else 'inactive'} ({cm_msg})"
-        )
+        if all_sessions:
+            records = self._list_all_session_records()
+            if records:
+                lines = ["All sessions:"]
+                for rec in records:
+                    alias_part = f" ({rec['alias']})" if rec["alias"] else ""
+                    state_part = "active" if rec["alive"] else "saved"
+                    current_mark = " [current]" if rec["session_id"] == sid else ""
+                    lines.append(
+                        f"- {rec['session_id']}: {rec['host']}{alias_part}:{rec['cwd'] or '~'} "
+                        f"[{state_part}]{current_mark}"
+                    )
+                parts.append("\n".join(lines))
+            else:
+                parts.append("All sessions: (none)")
 
-    def disconnect(self, host: Optional[str] = None) -> str:
-        target = (host or "").strip() or self.current_host
+        return "\n".join(parts)
+
+    def disconnect(
+        self, host: Optional[str] = None, session_id: Optional[str] = None
+    ) -> str:
+        sid, binding = self._get_session(session_id)
+        explicit = (host or "").strip()
+        target = explicit or (str(binding["host"]) if binding and binding.get("host") else "")
         if not target:
-            return "No active SSH host to disconnect."
+            return f"No active SSH host to disconnect for session '{sid}'."
+
+        cleared = False
+        if binding and target == binding.get("host"):
+            self.sessions.pop(sid, None)
+            self._remove_session_file(sid)
+            cleared = True
+
+        state_note = f" Session '{sid}' state cleared." if cleared else ""
+        if self._has_other_live_sessions_for_host(target, exclude_sid=sid):
+            return (
+                f"Disconnected session '{sid}' from '{target}'. "
+                f"Kept ControlMaster alive because another active session is still using '{target}'."
+            )
 
         exit_cmd = _base_ssh_args() + ["-O", "exit", target]
         proc = subprocess.run(
@@ -556,18 +778,9 @@ class SshSessionState:
             check=False,
         )
         msg = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
-        cleared = False
-        if target == self.current_host:
-            self.current_host = None
-            self.current_cwd = None
-            self.current_alias = None
-            cleared = True
         self.host_homes.pop(target, None)
         self.host_has_rg.pop(target, None)
-        if cleared:
-            self._clear_state_file()
 
-        state_note = " Session state cleared." if cleared else ""
         if proc.returncode == 0:
             return f"Disconnected ControlMaster for '{target}'.{state_note}"
         return f"ControlMaster exit for '{target}' returned {proc.returncode} ({msg}).{state_note}"
@@ -578,13 +791,14 @@ class SshSessionState:
         cwd: Optional[str] = None,
         host: Optional[str] = None,
         timeout: int = DEFAULT_EXEC_TIMEOUT,
+        session_id: Optional[str] = None,
     ) -> str:
         if not command or not command.strip():
             raise ValueError("'command' is required.")
-        target_host = self._target_host(host)
+        target_host = self._target_host(host, session_id)
         if target_host not in self.host_homes:
             self._ensure_home_and_rg(target_host)
-        target_cwd = self._target_cwd(target_host, cwd)
+        target_cwd = self._target_cwd(target_host, cwd, session_id)
         eff_timeout = max(1, min(int(timeout or DEFAULT_EXEC_TIMEOUT), MAX_EXEC_TIMEOUT))
 
         cwd_q = self._remote_quote_path(target_cwd)
@@ -611,12 +825,15 @@ class SshSessionState:
         max_depth: int = 2,
         show_hidden: bool = False,
         host: Optional[str] = None,
+        session_id: Optional[str] = None,
     ) -> str:
-        target_host = self._target_host(host)
+        target_host = self._target_host(host, session_id)
         if target_host not in self.host_homes:
             self._ensure_home_and_rg(target_host)
         resolved = _resolve_remote_path(
-            path, self._target_cwd(target_host), self.host_homes.get(target_host)
+            path,
+            self._target_cwd(target_host, session_id=session_id),
+            self.host_homes.get(target_host),
         )
         depth = max(1, min(int(max_depth or 2), 5))
         path_q = self._remote_quote_path(resolved)
@@ -655,14 +872,17 @@ class SshSessionState:
         start_line: int = 1,
         end_line: Optional[int] = None,
         host: Optional[str] = None,
+        session_id: Optional[str] = None,
     ) -> str:
         if not path or not path.strip():
             raise ValueError("'path' is required.")
-        target_host = self._target_host(host)
+        target_host = self._target_host(host, session_id)
         if target_host not in self.host_homes:
             self._ensure_home_and_rg(target_host)
         resolved = _resolve_remote_path(
-            path, self._target_cwd(target_host), self.host_homes.get(target_host)
+            path,
+            self._target_cwd(target_host, session_id=session_id),
+            self.host_homes.get(target_host),
         )
         path_q = self._remote_quote_path(resolved)
 
@@ -732,16 +952,19 @@ class SshSessionState:
         append: bool = False,
         create_dirs: bool = True,
         host: Optional[str] = None,
+        session_id: Optional[str] = None,
     ) -> str:
         if not path or not path.strip():
             raise ValueError("'path' is required.")
         if content is None:
             raise ValueError("'content' is required.")
-        target_host = self._target_host(host)
+        target_host = self._target_host(host, session_id)
         if target_host not in self.host_homes:
             self._ensure_home_and_rg(target_host)
         resolved = _resolve_remote_path(
-            path, self._target_cwd(target_host), self.host_homes.get(target_host)
+            path,
+            self._target_cwd(target_host, session_id=session_id),
+            self.host_homes.get(target_host),
         )
         path_q = self._remote_quote_path(resolved)
 
@@ -763,6 +986,7 @@ class SshSessionState:
         replacement: str,
         replace_all: bool = False,
         host: Optional[str] = None,
+        session_id: Optional[str] = None,
     ) -> str:
         if not path or not path.strip():
             raise ValueError("'path' is required.")
@@ -771,11 +995,13 @@ class SshSessionState:
         if replacement is None:
             raise ValueError("'replacement' is required.")
 
-        target_host = self._target_host(host)
+        target_host = self._target_host(host, session_id)
         if target_host not in self.host_homes:
             self._ensure_home_and_rg(target_host)
         resolved = _resolve_remote_path(
-            path, self._target_cwd(target_host), self.host_homes.get(target_host)
+            path,
+            self._target_cwd(target_host, session_id=session_id),
+            self.host_homes.get(target_host),
         )
         path_q = self._remote_quote_path(resolved)
 
@@ -830,13 +1056,16 @@ class SshSessionState:
         case_sensitive: bool = True,
         max_results: int = DEFAULT_SEARCH_RESULTS,
         host: Optional[str] = None,
+        session_id: Optional[str] = None,
     ) -> str:
         if not query:
             raise ValueError("'query' is required.")
-        target_host = self._target_host(host)
+        target_host = self._target_host(host, session_id)
         _, has_rg = self._ensure_home_and_rg(target_host)
         resolved = _resolve_remote_path(
-            path, self._target_cwd(target_host), self.host_homes.get(target_host)
+            path,
+            self._target_cwd(target_host, session_id=session_id),
+            self.host_homes.get(target_host),
         )
         path_q = self._remote_quote_path(resolved)
         limit = max(1, min(int(max_results or DEFAULT_SEARCH_RESULTS), MAX_SEARCH_RESULTS))
@@ -880,13 +1109,20 @@ class SshSessionState:
         return header + "\n" + "\n".join(lines)
 
 
+_SESSION_ID_SCHEMA: dict[str, Any] = {
+    "type": "string",
+    "description": "Optional conversation/session ID to isolate SSH workspace state per conversation (defaults to 'default'; auto-injected by the plugin PreToolUse hook).",
+}
+
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "ssh_list_hosts",
         "description": "List configured workspace aliases (~/.config/ssh-workspace/aliases.json) and SSH host aliases from ~/.ssh/config.",
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "session_id": _SESSION_ID_SCHEMA,
+            },
             "additionalProperties": False,
         },
     },
@@ -942,6 +1178,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional remote working directory override (defaults to alias cwd or remote $HOME).",
                 },
+                "session_id": _SESSION_ID_SCHEMA,
             },
             "required": ["host"],
             "additionalProperties": False,
@@ -949,23 +1186,30 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "ssh_status",
-        "description": "Show the active SSH host, remote working directory, and ControlMaster connection status.",
+        "description": "Show the active SSH host, remote working directory, and ControlMaster connection status for the current session.",
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "session_id": _SESSION_ID_SCHEMA,
+                "all_sessions": {
+                    "type": "boolean",
+                    "description": "Also list all active and saved SSH sessions across conversations (default false).",
+                },
+            },
             "additionalProperties": False,
         },
     },
     {
         "name": "ssh_disconnect",
-        "description": "Close the ControlMaster connection for the specified or active SSH host and clear session state.",
+        "description": "Disconnect this session from its SSH host. Closes the ControlMaster connection only when no other active session uses that host.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "host": {
                     "type": "string",
-                    "description": "Optional SSH host to disconnect (defaults to the active host).",
-                }
+                    "description": "Optional SSH host to disconnect (defaults to the active host for this session).",
+                },
+                "session_id": _SESSION_ID_SCHEMA,
             },
             "additionalProperties": False,
         },
@@ -992,6 +1236,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "integer",
                     "description": "Timeout in seconds (default 60, max 600).",
                 },
+                "session_id": _SESSION_ID_SCHEMA,
             },
             "required": ["command"],
             "additionalProperties": False,
@@ -1019,6 +1264,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional SSH host override.",
                 },
+                "session_id": _SESSION_ID_SCHEMA,
             },
             "additionalProperties": False,
         },
@@ -1045,6 +1291,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional SSH host override.",
                 },
+                "session_id": _SESSION_ID_SCHEMA,
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -1076,6 +1323,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional SSH host override.",
                 },
+                "session_id": _SESSION_ID_SCHEMA,
             },
             "required": ["path", "content"],
             "additionalProperties": False,
@@ -1107,6 +1355,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional SSH host override.",
                 },
+                "session_id": _SESSION_ID_SCHEMA,
             },
             "required": ["path", "target", "replacement"],
             "additionalProperties": False,
@@ -1146,6 +1395,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional SSH host override.",
                 },
+                "session_id": _SESSION_ID_SCHEMA,
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -1158,32 +1408,40 @@ def _dispatch_tool(
     state: SshSessionState, name: str, args: dict[str, Any]
 ) -> tuple[str, bool]:
     """Execute a tool by name and return (text, is_error)."""
+    session_id = args.get("session_id")
     handlers: dict[str, Callable[[], str]] = {
-        "ssh_list_hosts": lambda: state.list_hosts(),
+        "ssh_list_hosts": lambda: state.list_hosts(session_id),
         "ssh_set_alias": lambda: state.set_alias(
             args.get("name", ""), args.get("host", ""), args.get("cwd", "")
         ),
         "ssh_remove_alias": lambda: state.remove_alias(args.get("name", "")),
-        "ssh_connect": lambda: state.connect(args.get("host", ""), args.get("cwd")),
-        "ssh_status": lambda: state.status(),
-        "ssh_disconnect": lambda: state.disconnect(args.get("host")),
+        "ssh_connect": lambda: state.connect(
+            args.get("host", ""), args.get("cwd"), session_id
+        ),
+        "ssh_status": lambda: state.status(
+            session_id, bool(args.get("all_sessions", False))
+        ),
+        "ssh_disconnect": lambda: state.disconnect(args.get("host"), session_id),
         "ssh_exec": lambda: state.exec_cmd(
             args.get("command", ""),
             args.get("cwd"),
             args.get("host"),
             args.get("timeout", DEFAULT_EXEC_TIMEOUT),
+            session_id,
         ),
         "ssh_list_dir": lambda: state.list_dir(
             args.get("path", "."),
             args.get("max_depth", 2),
             bool(args.get("show_hidden", False)),
             args.get("host"),
+            session_id,
         ),
         "ssh_read_file": lambda: state.read_file(
             args.get("path", ""),
             args.get("start_line", 1),
             args.get("end_line"),
             args.get("host"),
+            session_id,
         ),
         "ssh_write_file": lambda: state.write_file(
             args.get("path", ""),
@@ -1191,6 +1449,7 @@ def _dispatch_tool(
             bool(args.get("append", False)),
             bool(args.get("create_dirs", True)),
             args.get("host"),
+            session_id,
         ),
         "ssh_edit_file": lambda: state.edit_file(
             args.get("path", ""),
@@ -1198,6 +1457,7 @@ def _dispatch_tool(
             args.get("replacement"),
             bool(args.get("replace_all", False)),
             args.get("host"),
+            session_id,
         ),
         "ssh_search": lambda: state.search(
             args.get("query", ""),
@@ -1207,6 +1467,7 @@ def _dispatch_tool(
             bool(args.get("case_sensitive", True)),
             args.get("max_results", DEFAULT_SEARCH_RESULTS),
             args.get("host"),
+            session_id,
         ),
     }
 
@@ -1286,31 +1547,28 @@ def _handle_request(state: SshSessionState, msg: dict[str, Any]) -> Optional[dic
 
 def main() -> int:
     state = SshSessionState()
-    try:
-        for raw_line in sys.stdin:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError as exc:
-                _write_response(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {"code": -32700, "message": f"Parse error: {exc}"},
-                    }
-                )
-                continue
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError as exc:
+            _write_response(
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                }
+            )
+            continue
 
-            if not isinstance(msg, dict):
-                continue
+        if not isinstance(msg, dict):
+            continue
 
-            resp = _handle_request(state, msg)
-            if resp is not None:
-                _write_response(resp)
-    finally:
-        state._clear_state_file()
+        resp = _handle_request(state, msg)
+        if resp is not None:
+            _write_response(resp)
     return 0
 
 
